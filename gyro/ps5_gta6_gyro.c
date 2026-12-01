@@ -11,6 +11,7 @@
 #include <netinet/in.h>
 #include <pthread.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -33,6 +34,17 @@
 #define GTA6_PAD_STATE_RVA  0x0e7c2130ull
 #define GTA6_CAM_DIR_RVA    0x0adb8a30ull
 #define GTA6_DIR_INVEH_OFF  0x0c1cull
+/* Found statically in camGameplayDirector update (0x1dcbd6c..0x1dcc31c): the director
+ * caches the followed ped's selected weapon (weapon-info ptr + its name hash).
+ * Only refreshed while on foot. Weapon-info: +0x1c name hash, +0x2c group hash. */
+#define GTA6_DIR_WINFO_OFF  0x0930ull
+#define GTA6_DIR_WHASH_OFF  0x0940ull
+#define GTA6_WINFO_HASH_OFF 0x1cull
+#define GTA6_WINFO_GROUP_OFF 0x2cull
+#define HASH_WEAPON_UNARMED    0xA2719263u
+#define HASH_WEAPON_FLASHLIGHT 0x8BB05FD7u
+#define HASH_GROUP_MELEE       0xD49321D4u
+#define HASH_GROUP_UNARMED     0xA00FC1E4u
 #define GTA6_MAGIC          0x52415736u
 #define GYRO_HTTP_PORT      8098
 #define GYRO_CFG_PATH       "/data/ps5-gta6-gyro.ini"
@@ -72,8 +84,14 @@ typedef struct __attribute__((packed)) {
     float    gyro[3];      /* +0x18: ScePadData +0x28 (rad/s angular velocity) */
     uint32_t steer_active; /* +0x24 */
     uint8_t  steer_lx;     /* +0x28 */
-    uint8_t  _pad[3];      /* +0x29 */
+    uint8_t  touch_fingers;/* +0x29: ScePadData +0x34 (touchData.fingers, 0..2) */
+    uint8_t  _pad[2];      /* +0x2a */
 } GyroPadState;
+/* The pad cave hard-codes these offsets. */
+_Static_assert(sizeof(GyroPadState) == 0x2c, "GyroPadState size");
+_Static_assert(offsetof(GyroPadState, steer_active) == 0x24, "steer_active offset");
+_Static_assert(offsetof(GyroPadState, steer_lx) == 0x28, "steer_lx offset");
+_Static_assert(offsetof(GyroPadState, touch_fingers) == 0x29, "touch_fingers offset");
 
 static const uint8_t CAM_ORIG[13] = {
     0xc5, 0xf8, 0x10, 0x43, 0x30,
@@ -99,15 +117,19 @@ static const uint8_t CAM_CAVE[178] = {
 };
 
 static const uint8_t PAD_ORIG[5] = { 0xe8, 0x8e, 0x4f, 0xb5, 0x00 };
-static const uint8_t PAD_CAVE[119] = {
+/* Pad cave (125 bytes). Same as v1.2 plus "mov cl,[rsi+0x34]; mov [rdx+0x29],cl"
+ * (+0x57) copying ScePadData.touchData.fingers into GyroPadState.touch_fingers.
+ * The two early-exit jumps (+0x13, +0x19) were widened by 6 to still land on `ret`. */
+static const uint8_t PAD_CAVE[125] = {
     0x56, 0x57, 0x48, 0x83, 0xec, 0x08, 0xe8, 0x85, 0xd1, 0xff, 0xff, 0x48,
-    0x83, 0xc4, 0x08, 0x5f, 0x5e, 0x85, 0xc0, 0x75, 0x61, 0x80, 0x7e, 0x4c,
-    0x00, 0x74, 0x5b, 0x51, 0x52, 0x48, 0x8d, 0x15, 0x0c, 0x7f, 0x85, 0x05,
+    0x83, 0xc4, 0x08, 0x5f, 0x5e, 0x85, 0xc0, 0x75, 0x67, 0x80, 0x7e, 0x4c,
+    0x00, 0x74, 0x61, 0x51, 0x52, 0x48, 0x8d, 0x15, 0x0c, 0x7f, 0x85, 0x05,
     0xff, 0x02, 0x8b, 0x0e, 0x89, 0x4a, 0x04, 0x66, 0x8b, 0x4e, 0x04, 0x66,
     0x89, 0x4a, 0x08, 0x66, 0x8b, 0x4e, 0x08, 0x66, 0x89, 0x4a, 0x0a, 0x48,
     0x8b, 0x4e, 0x1c, 0x48, 0x89, 0x4a, 0x0c, 0x8b, 0x4e, 0x24, 0x89, 0x4a,
     0x14, 0x48, 0x8b, 0x4e, 0x28, 0x48, 0x89, 0x4a, 0x18, 0x8b, 0x4e, 0x30,
-    0x89, 0x4a, 0x20, 0x83, 0x7a, 0x24, 0x00, 0x74, 0x17, 0x0f, 0xb6, 0x4e,
+    0x89, 0x4a, 0x20, 0x8a, 0x4e, 0x34, 0x88, 0x4a, 0x29,
+    0x83, 0x7a, 0x24, 0x00, 0x74, 0x17, 0x0f, 0xb6, 0x4e,
     0x04, 0x83, 0xf9, 0x68, 0x72, 0x0e, 0x81, 0xf9, 0x98, 0x00, 0x00, 0x00,
     0x77, 0x06, 0x8a, 0x4a, 0x28, 0x88, 0x4e, 0x04, 0x5a, 0x59, 0xc3
 };
@@ -125,6 +147,9 @@ typedef struct {
     int steer_sens;   /* 25..300 (100 = 1.0x) */
     int steer_dz;     /* 0..30 (*0.01 G) */
     int steer_invert; /* 0/1 */
+    int touch_aim;    /* 0/1: finger on touchpad also enables gyro aim */
+    int l2_no_vehicle;/* 0/1: L2 never enables gyro in vehicles (touchpad only) */
+    int l2_no_melee;  /* 0/1: L2 only enables gyro with a gun/flashlight out (experimental) */
 } GyroConfig;
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -133,7 +158,8 @@ static GyroConfig g_cfg = {
     .gyro_aim = 1, .ads_only = 1, .yaw_mode = 2,
     .gyro_sens = 15, .gyro_yratio = 100, .gyro_dz = 2,
     .invert_x = 0, .invert_y = 0,
-    .gyro_steer = 1, .steer_sens = 160, .steer_dz = 5, .steer_invert = 0
+    .gyro_steer = 1, .steer_sens = 160, .steer_dz = 5, .steer_invert = 0,
+    .touch_aim = 1, .l2_no_vehicle = 1, .l2_no_melee = 0
 };
 
 static pid_t    g_pid = -1;
@@ -143,7 +169,11 @@ static uint32_t g_last_cam_hits = 0, g_reset_seq = 1;
 static uint64_t g_last_cam_change_ns = 0;
 static double   g_acc_yaw = 0.0, g_acc_pitch = 0.0;
 static float    g_live_gyro[3] = {0}, g_live_grav[3] = {0};
-static uint8_t  g_live_steer_lx = 128;
+static uint8_t  g_live_steer_lx = 128, g_live_touch = 0;
+/* Cached weapon state (refreshed every 100 ms while on foot) */
+static uint32_t g_weapon_hash = 0, g_weapon_group = 0;
+static int      g_weapon_group_valid = 0, g_weapon_aimable = 0;
+static int      g_aim_src_l2 = 0, g_aim_src_touch = 0;
 
 static void notify(const char *fmt, ...) {
     notify_t n;
@@ -177,6 +207,9 @@ static void cfg_clamp(GyroConfig *c) {
     c->steer_sens   = clampi(c->steer_sens, 25, 300);
     c->steer_dz     = clampi(c->steer_dz, 0, 30);
     c->steer_invert = c->steer_invert ? 1 : 0;
+    c->touch_aim     = c->touch_aim ? 1 : 0;
+    c->l2_no_vehicle = c->l2_no_vehicle ? 1 : 0;
+    c->l2_no_melee   = c->l2_no_melee ? 1 : 0;
 }
 
 static void cfg_load(void) {
@@ -199,6 +232,9 @@ static void cfg_load(void) {
             else if (!strcmp(k, "steer_sens")) g_cfg.steer_sens = v;
             else if (!strcmp(k, "steer_dz")) g_cfg.steer_dz = v;
             else if (!strcmp(k, "steer_invert")) g_cfg.steer_invert = v;
+            else if (!strcmp(k, "touch_aim")) g_cfg.touch_aim = v;
+            else if (!strcmp(k, "l2_no_vehicle")) g_cfg.l2_no_vehicle = v;
+            else if (!strcmp(k, "l2_no_melee")) g_cfg.l2_no_melee = v;
         }
     }
     fclose(f);
@@ -211,10 +247,10 @@ static void cfg_save_locked(void) {
     fprintf(f,
         "gyro_aim=%d\nads_only=%d\nyaw_mode=%d\ngyro_sens=%d\ngyro_yratio=%d\n"
         "gyro_dz=%d\ninvert_x=%d\ninvert_y=%d\ngyro_steer=%d\nsteer_sens=%d\n"
-        "steer_dz=%d\nsteer_invert=%d\n",
+        "steer_dz=%d\nsteer_invert=%d\ntouch_aim=%d\nl2_no_vehicle=%d\nl2_no_melee=%d\n",
         g_cfg.gyro_aim, g_cfg.ads_only, g_cfg.yaw_mode, g_cfg.gyro_sens, g_cfg.gyro_yratio,
         g_cfg.gyro_dz, g_cfg.invert_x, g_cfg.invert_y, g_cfg.gyro_steer, g_cfg.steer_sens,
-        g_cfg.steer_dz, g_cfg.steer_invert);
+        g_cfg.steer_dz, g_cfg.steer_invert, g_cfg.touch_aim, g_cfg.l2_no_vehicle, g_cfg.l2_no_melee);
     fclose(f);
 }
 
@@ -304,6 +340,32 @@ static int phys_rw(uint64_t va, void *buf, size_t len, int wr) {
 static void detach_locked(void) {
     g_attached = 0; g_hook_live = 0; g_aim_active = 0; g_in_vehicle = 0;
     g_pid = -1; g_base = 0; g_cr3 = 0;
+    g_weapon_hash = 0; g_weapon_group = 0; g_weapon_group_valid = 0; g_weapon_aimable = 0;
+    g_aim_src_l2 = 0; g_aim_src_touch = 0; g_live_touch = 0;
+}
+
+/* Read the director's cached weapon. Group is trusted only if the info's own name hash
+ * matches the cached hash (one director lookup path may store a wrapper entry instead). */
+static void read_weapon_locked(uint64_t dir) {
+    uint64_t info = 0;
+    uint32_t hash = 0, ihash = 0, group = 0;
+    int gvalid = 0;
+    if (phys_rw(dir + GTA6_DIR_WINFO_OFF, &info, sizeof info, 0) != 0 ||
+        phys_rw(dir + GTA6_DIR_WHASH_OFF, &hash, sizeof hash, 0) != 0)
+        return;
+    if (info >= 0x400000ull && info < 0x0000800000000000ull && (info & 3) == 0 &&
+        phys_rw(info + GTA6_WINFO_HASH_OFF, &ihash, sizeof ihash, 0) == 0 && ihash == hash &&
+        phys_rw(info + GTA6_WINFO_GROUP_OFF, &group, sizeof group, 0) == 0)
+        gvalid = 1;
+    g_weapon_hash = hash;
+    g_weapon_group = gvalid ? group : 0;
+    g_weapon_group_valid = gvalid;
+    if (hash == HASH_WEAPON_FLASHLIGHT)
+        g_weapon_aimable = 1;
+    else if (hash == 0 || hash == HASH_WEAPON_UNARMED)
+        g_weapon_aimable = 0;
+    else
+        g_weapon_aimable = !(gvalid && (group == HASH_GROUP_MELEE || group == HASH_GROUP_UNARMED));
 }
 
 static void try_attach_locked(void) {
@@ -395,6 +457,9 @@ static const char HTML_PAGE[] =
 "<div class='card'><h2>Gyro Aim (1:1 Direct Camera)</h2>"
 "<div class='row'><label>Enable Gyro Aim</label><input type='checkbox' id='gyro_aim'></div>"
 "<div class='row'><label>ADS Only (L2 held)</label><input type='checkbox' id='ads_only'></div>"
+"<div class='row'><label>Enable on Touchpad touch</label><input type='checkbox' id='touch_aim'></div>"
+"<div class='row'><label>Disable L2 gyro aim when driving <small>(touchpad only in vehicles)</small></label><input type='checkbox' id='l2_no_vehicle'></div>"
+"<div class='row'><label>Disable L2 gyro aim when unarmed / melee <small>(experimental)</small></label><input type='checkbox' id='l2_no_melee'></div>"
 "<div class='row'><label>Yaw Axis</label><select id='yaw_mode'><option value='0'>Yaw (Y)</option><option value='1'>Roll (Z)</option><option value='2'>Combined (Y+Z)</option></select></div>"
 "<div class='row'><label>Sensitivity (<span id='v_sens'></span>)</label><input type='range' id='gyro_sens' min='1' max='50'></div>"
 "<div class='row'><label>Vertical % (<span id='v_yr'></span>)</label><input type='range' id='gyro_yratio' min='25' max='200'></div>"
@@ -407,14 +472,21 @@ static const char HTML_PAGE[] =
 "<div class='row'><label>Invert Steering</label><input type='checkbox' id='steer_invert'></div></div>"
 "<div class='card row'><span>Hold <b>L1+R1+Options</b> (1.5s) or click:</span><button class='danger' id='stop'>Stop &amp; Unhook</button></div>"
 "<script>const $=id=>document.getElementById(id);"
-"const IDS=['gyro_aim','ads_only','yaw_mode','gyro_sens','gyro_yratio','gyro_dz','invert_x','invert_y','gyro_steer','steer_sens','steer_dz','steer_invert'];"
+"const IDS=['gyro_aim','ads_only','touch_aim','l2_no_vehicle','l2_no_melee','yaw_mode','gyro_sens','gyro_yratio','gyro_dz','invert_x','invert_y','gyro_steer','steer_sens','steer_dz','steer_invert'];"
+"const WN={0:'none',0xA2719263:'Unarmed',0x8BB05FD7:'Flashlight'},GN={0xD49321D4:'Melee',0xA00FC1E4:'Unarmed'};"
+"const hx=v=>'0x'+(v>>>0).toString(16).toUpperCase().padStart(8,'0');"
 "let busy=0;async function poll(){try{const r=await(await fetch('/api/state',{cache:'no-store'})).json();"
 "$('st').textContent=!r.attached?'Waiting for GTA VI':r.aim_active?'Gyro Aim ACTIVE':r.hook_live?'Attached (idle)':'Attached (menu)';"
 "$('st').style.color=r.aim_active?'#4ade80':r.attached?'#facc15':'';"
 "$('stats').innerHTML=`<div class='stat'><b>Mode</b>${r.in_vehicle?'In Vehicle':'On Foot'}</div>"
 "<div class='stat'><b>Gyro (rad/s)</b>${r.gx.toFixed(2)}, ${r.gy.toFixed(2)}, ${r.gz.toFixed(2)}</div>"
 "<div class='stat'><b>Tilt (G)</b>${r.ax.toFixed(2)}, ${r.ay.toFixed(2)}, ${r.az.toFixed(2)}</div>"
-"<div class='stat'><b>Steer LX</b>${r.steer_lx}</div>`;"
+"<div class='stat'><b>Steer LX</b>${r.steer_lx}</div>"
+"<div class='stat'><b>Touchpad fingers</b>${r.touch}</div>"
+"<div class='stat'><b>Aim trigger</b>${[r.src_l2?'L2':'',r.src_touch?'Touch':''].filter(Boolean).join(' + ')||'-'}</div>"
+"<div class='stat'><b>Weapon</b>${WN[r.w_hash]||hx(r.w_hash)}</div>"
+"<div class='stat'><b>Weapon group</b>${r.w_gvalid?(GN[r.w_group]||hx(r.w_group)):'unknown'}</div>"
+"<div class='stat'><b>Gun / flashlight out</b>${r.w_aimable?'Yes':'No'}</div>`;"
 "if(!busy){IDS.forEach(k=>{const el=$(k);if(el.type==='checkbox')el.checked=!!r.cfg[k];else el.value=r.cfg[k];});"
 "$('v_sens').textContent=(r.cfg.gyro_sens/10).toFixed(1)+'x';$('v_yr').textContent=r.cfg.gyro_yratio+'%';"
 "$('v_gdz').textContent=(r.cfg.gyro_dz/100).toFixed(2);$('v_ssens').textContent=r.cfg.steer_sens+'%';"
@@ -462,14 +534,19 @@ static void handle_http(int fd) {
         int w = snprintf(body, sizeof body,
             "{\"attached\":%d,\"hook_live\":%d,\"aim_active\":%d,\"in_vehicle\":%d,"
             "\"gx\":%.3f,\"gy\":%.3f,\"gz\":%.3f,\"ax\":%.3f,\"ay\":%.3f,\"az\":%.3f,\"steer_lx\":%u,"
+            "\"touch\":%u,\"src_l2\":%d,\"src_touch\":%d,"
+            "\"w_hash\":%u,\"w_group\":%u,\"w_gvalid\":%d,\"w_aimable\":%d,"
             "\"cfg\":{\"gyro_aim\":%d,\"ads_only\":%d,\"yaw_mode\":%d,\"gyro_sens\":%d,\"gyro_yratio\":%d,"
-            "\"gyro_dz\":%d,\"invert_x\":%d,\"invert_y\":%d,\"gyro_steer\":%d,\"steer_sens\":%d,\"steer_dz\":%d,\"steer_invert\":%d}}",
+            "\"gyro_dz\":%d,\"invert_x\":%d,\"invert_y\":%d,\"gyro_steer\":%d,\"steer_sens\":%d,\"steer_dz\":%d,\"steer_invert\":%d,"
+            "\"touch_aim\":%d,\"l2_no_vehicle\":%d,\"l2_no_melee\":%d}}",
             g_attached, g_hook_live, g_aim_active, g_in_vehicle,
             g_live_gyro[0], g_live_gyro[1], g_live_gyro[2],
             g_live_grav[0], g_live_grav[1], g_live_grav[2], (unsigned)g_live_steer_lx,
+            (unsigned)g_live_touch, g_aim_src_l2, g_aim_src_touch,
+            g_weapon_hash, g_weapon_group, g_weapon_group_valid, g_weapon_aimable,
             g_cfg.gyro_aim, g_cfg.ads_only, g_cfg.yaw_mode, g_cfg.gyro_sens, g_cfg.gyro_yratio,
             g_cfg.gyro_dz, g_cfg.invert_x, g_cfg.invert_y, g_cfg.gyro_steer, g_cfg.steer_sens,
-            g_cfg.steer_dz, g_cfg.steer_invert);
+            g_cfg.steer_dz, g_cfg.steer_invert, g_cfg.touch_aim, g_cfg.l2_no_vehicle, g_cfg.l2_no_melee);
         pthread_mutex_unlock(&g_lock);
         rlen = w > 0 ? (size_t)w : 0;
     } else if (!strcmp(path, "/api/set") && qs) {
@@ -486,6 +563,9 @@ static void handle_http(int fd) {
         parse_qint(qs, "steer_sens", &g_cfg.steer_sens);
         parse_qint(qs, "steer_dz", &g_cfg.steer_dz);
         parse_qint(qs, "steer_invert", &g_cfg.steer_invert);
+        parse_qint(qs, "touch_aim", &g_cfg.touch_aim);
+        parse_qint(qs, "l2_no_vehicle", &g_cfg.l2_no_vehicle);
+        parse_qint(qs, "l2_no_melee", &g_cfg.l2_no_melee);
         cfg_clamp(&g_cfg);
         cfg_save_locked();
         pthread_mutex_unlock(&g_lock);
@@ -588,6 +668,8 @@ int main(void) {
                 uint8_t iv = 0;
                 if (phys_rw(dir + GTA6_DIR_INVEH_OFF, &iv, 1, 0) == 0)
                     g_in_vehicle = (iv != 0) ? 1 : 0;
+                if (!g_in_vehicle)
+                    read_weapon_locked(dir);
             }
         }
 
@@ -611,7 +693,17 @@ int main(void) {
 
         int l1 = (ps.buttons & BTN_L1) != 0;
         int l2 = (ps.buttons & BTN_L2) != 0;
-        int want_aim = g_cfg.gyro_aim && g_hook_live && !l1 && (!g_cfg.ads_only || l2);
+        g_live_touch = ps.touch_fingers;
+        /* Two independent triggers feed ONE accumulator, so L2 + touch together never
+         * double the speed. "ADS Only" off means the L2 trigger is always considered held.
+         * The no-snap reset below only fires on an off->on edge of the combined result,
+         * so switching between L2 and touch while either is held keeps the camera steady. */
+        int src_l2 = g_cfg.ads_only ? l2 : 1;
+        if (g_in_vehicle && g_cfg.l2_no_vehicle) src_l2 = 0;          /* L2 = brake/reverse */
+        if (!g_in_vehicle && g_cfg.l2_no_melee && !g_weapon_aimable) src_l2 = 0; /* fists/melee */
+        int src_touch = g_cfg.touch_aim && ps.touch_fingers > 0;
+        g_aim_src_l2 = src_l2; g_aim_src_touch = src_touch;
+        int want_aim = g_cfg.gyro_aim && g_hook_live && !l1 && (src_l2 || src_touch);
         if (want_aim != g_aim_active) {
             g_aim_active = want_aim;
             uint32_t en = want_aim ? 1u : 0u;
@@ -647,7 +739,9 @@ int main(void) {
             phys_rw(g_base + GTA6_CAM_STATE_RVA + 0x08, pair, sizeof pair, 1);
         }
 
-        int want_steer = g_cfg.gyro_steer && g_hook_live && g_in_vehicle;
+        /* Touch-aiming from a vehicle: pause tilt steering so tilting aims instead of
+         * steering at the same time (the physical left stick still steers). */
+        int want_steer = g_cfg.gyro_steer && g_hook_live && g_in_vehicle && !(g_aim_active && src_touch);
         uint32_t s_act = want_steer ? 1u : 0u;
         uint8_t s_lx = 128;
         if (want_steer) {

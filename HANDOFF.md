@@ -56,7 +56,7 @@ Unpacked from decrypted fSELF `eboot.bin` using `tools/unpack_fself.py` into `<r
 
 ### Free Memory Used (Zero Conflicts)
 * **Camera Code Cave:** `0x08f6a000 .. 0x08f6b000` (4 KiB all-zero `.text` padding; 178 bytes used). Completely disjoint from `VI-Patch` (`0x8f692e0..0x8f69fe7`).
-* **Pad Hook Code Cave (`gyro`):** `0x08f6a200` (119 bytes, inside the same `0x08f6a000..0x08f6b000` padding).
+* **Pad Hook Code Cave (`gyro`):** `0x08f6a200` (125 bytes, inside the same `0x08f6a000..0x08f6b000` padding).
 * **Shared `.bss` State:**
   * `0x0e7c2100` (`RawAimState`, 48 bytes) & `0x0e7c2130` (`GyroPadState`, 44 bytes) — both inside the verified 0-xref `.bss` gap `0x0e7c20a8..0x0e7c217b`.
 
@@ -66,7 +66,21 @@ Unpacked from decrypted fSELF `eboot.bin` using `tools/unpack_fself.py` into `<r
   * `+0x0c`: `quat` (`float[4]`, unit quaternion)
   * `+0x1c`: `gravity / accel` (`float[3]`, ~1.0 G vector; `gravity[0]` = left/right tilt for steering)
   * `+0x28`: `gyro / angularVelocity` (`float[3]`, rad/s: `[0]` pitch, `[1]` yaw, `[2]` roll)
-* **Pad Hook Cave (`0x08f6a200`, 119 bytes):** Preserves 16-byte stack alignment (`push rsi; push rdi; sub rsp, 8; call 0x8f67390; add rsp, 8; pop rdi; pop rsi`), uses integer-only registers (`rcx`/`rdx`, no XMM/YMM), snapshots `GyroPadState` to `0x0e7c2130`, and overrides `ScePadData.leftStick.x` when `steer_active != 0` and the physical left stick is centered (`104..152`).
+  * `+0x34`: `touchData.fingers` (`uint8_t`, 0..2 fingers on the touchpad)
+* **Pad Hook Cave (`0x08f6a200`, 125 bytes):** Preserves 16-byte stack alignment (`push rsi; push rdi; sub rsp, 8; call 0x8f67390; add rsp, 8; pop rdi; pop rsi`), uses integer-only registers (`rcx`/`rdx`, no XMM/YMM), snapshots `GyroPadState` to `0x0e7c2130` (including `touchData.fingers` → `GyroPadState+0x29` via `mov cl,[rsi+0x34]; mov [rdx+0x29],cl` at cave `+0x57`), and overrides `ScePadData.leftStick.x` when `steer_active != 0` and the physical left stick is centered (`104..152`).
+
+### Player Weapon State (static RE, **not yet confirmed on console**)
+Found by static analysis of `eboot.elf` (v01.002.001); verify with the gyro Web UI weapon readout before relying on it.
+| Symbol / Role | RVA / Offset | Notes |
+| --- | --- | --- |
+| Local player ped | `[0x0ae76d70]` | Director caches it at `dir+0x928`; `dir+0xab2` = "player ped changed" flag |
+| `camGameplayDirector` update | `0x01dcb910` | Weapon cache block `0x1dcbd6c..0x1dcc31c`; skipped while `dir+0x280 == 0` (vehicle) |
+| Ped selected weapon hash | `[[ped+0x20]+0x260]` | Looked up by the director in the weapon-info list |
+| `dir+0x0930` / `dir+0x0940` | — | Cached weapon-info pointer / its name hash (`0` if no match); previous values at `+0x938` / `+0x944` |
+| Weapon-info `+0x1c` / `+0x2c` | — | Name hash / group hash (initializer `0x2cbda90` defaults the group to `GROUP_UNARMED`) |
+| Hashes (GTA-V joaat, present as code immediates) | — | `WEAPON_UNARMED 0xA2719263`, `GROUP_MELEE 0xD49321D4`, `GROUP_UNARMED 0xA00FC1E4`; `WEAPON_FLASHLIGHT 0x8BB05FD7` (name assumed) |
+| Entity components | `0x00011560`, `0x00396cc0` | ECS getters: `[entity+0x9c]` handle → component pool `[0xdcece68] + id*0x10` (base) / `+8` (stride) |
+* Caveat: a second director lookup path (`0x1dcc8f3`) can store a wrapper entry at `+0x930`; the payload only trusts the group when `[info+0x1c] == [dir+0x940]`.
 
 ---
 
@@ -205,6 +219,12 @@ cp out/etaHEN/payloads/ps5-kbm-bridge.elf ../ps5-kbm-bridge-rawaim.elf
 ---
 
 ## 5. Roadmap / TODO
+
+### Unreleased (gyro)
+* **Touchpad gyro trigger:** a finger on the touchpad also enables gyro aim (`touch_aim`, default on). L2 and touch feed one accumulator (no double speed); the no-snap reset fires only on the combined off→on edge.
+* **`l2_no_vehicle`** (default on): in vehicles L2 (brake/reverse) never enables gyro; touchpad only. Tilt steering pauses while touch-aiming in a vehicle.
+* **`l2_no_melee`** (default off, experimental): on foot, L2 enables gyro only when the director's cached weapon is a gun/flashlight (see *Player Weapon State*). Web UI shows live touch count, aim trigger, weapon hash, group and "gun out" for console verification.
+* `ads_only = 0` ("always on") is treated as "L2 always held", so both L2 rules apply to it too.
 
 ### Released in `v1.2.0`
 * **DualSense Direct 1:1 Gyro Aim & Vehicle Gyro Steering (`gyro/ps5_gta6_gyro.c`, `gyro/Makefile`):**
