@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * PS5 GTA VI (PPSA38500 v01.002.001) Direct 1:1 DualSense Gyro Aim & Gyro Steering.
  * - Camera hook: 0x04b97483 -> cave 0x08f6a000, RawAimState 0x0e7c2100 (48B)
- * - Pad hook:    0x084123fd -> cave 0x08f6a200, GyroPadState 0x0e7c2130 (44B)
+ * - Pad hook:    0x084123fd -> cave 0x08f6a200, GyroPadState 0x0e7c2130 (48B),
+ *                TouchMap 0x09ec8f00 (24B, unused rodata tail: readable by the game, written by this payload)
  * - Web UI:      http://<PS5-IP>:8098
  * - Stop combo:  Hold L1 + R1 + Options for 1.5s (or click Stop in Web UI)
  */
@@ -32,6 +33,7 @@
 #define GTA6_PAD_HOOK_RVA   0x084123fdull
 #define GTA6_PAD_CAVE_RVA   0x08f6a200ull
 #define GTA6_PAD_STATE_RVA  0x0e7c2130ull
+#define GTA6_PAD_TABLE_RVA  0x09ec8f00ull   /* rodata tail (R-- for the game); NOT .text: .text is execute-only */
 #define GTA6_CAM_DIR_RVA    0x0adb8a30ull
 #define GTA6_DIR_INVEH_OFF  0x0c1cull
 /* Found statically in camGameplayDirector update (0x1dcbd6c..0x1dcc31c): the director
@@ -49,10 +51,31 @@
 #define GYRO_HTTP_PORT      8098
 #define GYRO_CFG_PATH       "/data/ps5-gta6-gyro.ini"
 
+#define BTN_L3              0x00000002u
+#define BTN_R3              0x00000004u
 #define BTN_OPTIONS         0x00000008u
+#define BTN_UP              0x00000010u
+#define BTN_RIGHT           0x00000020u
+#define BTN_DOWN            0x00000040u
+#define BTN_LEFT            0x00000080u
 #define BTN_L2              0x00000100u
+#define BTN_R2              0x00000200u
 #define BTN_L1              0x00000400u
 #define BTN_R1              0x00000800u
+#define BTN_TRIANGLE        0x00001000u
+#define BTN_CIRCLE          0x00002000u
+#define BTN_CROSS           0x00004000u
+#define BTN_SQUARE          0x00008000u
+#define BTN_TOUCH           0x00100000u
+/* Buttons a touchpad zone may send (Create/PS are system buttons and are excluded). */
+#define TP_ALLOWED_MASK (BTN_L3 | BTN_R3 | BTN_OPTIONS | BTN_UP | BTN_RIGHT | BTN_DOWN | BTN_LEFT | \
+                         BTN_L2 | BTN_R2 | BTN_L1 | BTN_R1 | BTN_TRIANGLE | BTN_CIRCLE | BTN_CROSS | \
+                         BTN_SQUARE | BTN_TOUCH)
+/* Special zone action (not a button): "One button shoot". Resolved by the payload when it
+ * builds the zone table: R2 on foot, R1 in vehicles (GTA VI Default scheme: fire = R2,
+ * vehicle/bike/aircraft fire = R1). Only allowed in a zone's first slot; the second slot
+ * is forced to None. */
+#define TP_ACT_SHOOT        0x40000000u
 
 typedef struct { char pad[45]; char msg[3075]; } notify_t;
 int sceKernelSendNotificationRequest(int, notify_t *, size_t, int);
@@ -73,25 +96,49 @@ typedef struct {
     float    frame_dpitch;
 } RawAimState;
 
+/* Pad state shared with the pad cave: the v1.2 44-byte layout. It sits inside a 0xD4-byte game
+ * fallback record (0x0e7c20a8..0x0e7c217b, see HANDOFF.md), so it must not grow. With touchpad
+ * zones OFF the cave writes exactly what v1.2 wrote. With zones ON two slots change meaning:
+ *   +0x0a l2 -> click-zone latch (zone + 1, 0 = not pressed); +0x0b r2 is then not updated
+ *   +0x14 gravity z -> touch[0] x (u16) / y (u16) */
 typedef struct __attribute__((packed)) {
     uint32_t hits;         /* +0x00 */
-    uint32_t buttons;      /* +0x04 */
+    uint32_t buttons;      /* +0x04: after touchpad zone remap */
     uint8_t  orig_lx;      /* +0x08 */
     uint8_t  orig_ly;      /* +0x09 */
-    uint8_t  l2;           /* +0x0a */
+    uint8_t  l2_or_zone;   /* +0x0a: zones off = L2 analog, zones on = latched zone + 1 */
     uint8_t  r2;           /* +0x0b */
-    float    gravity[3];   /* +0x0c: ScePadData +0x1c (tilt/gravity ~1G) */
+    float    gravity[2];   /* +0x0c: ScePadData +0x1c x,y (tilt; [0] = steering) */
+    union {                /* +0x14 */
+        float gravity_z;                              /* zones off: ScePadData +0x24 */
+        struct { uint16_t touch_x, touch_y; } touch;  /* zones on:  ScePadData +0x3c / +0x3e */
+    } s14;
     float    gyro[3];      /* +0x18: ScePadData +0x28 (rad/s angular velocity) */
     uint32_t steer_active; /* +0x24 */
     uint8_t  steer_lx;     /* +0x28 */
     uint8_t  touch_fingers;/* +0x29: ScePadData +0x34 (touchData.fingers, 0..2) */
-    uint8_t  _pad[2];      /* +0x2a */
+    uint8_t  _pad[2];      /* +0x2a: never written by the cave */
 } GyroPadState;
 /* The pad cave hard-codes these offsets. */
-_Static_assert(sizeof(GyroPadState) == 0x2c, "GyroPadState size");
+_Static_assert(sizeof(GyroPadState) == 0x2c, "GyroPadState size (must stay 44 bytes)");
+_Static_assert(offsetof(GyroPadState, l2_or_zone) == 0x0a, "l2_or_zone offset");
+_Static_assert(offsetof(GyroPadState, s14) == 0x14, "s14 offset");
+_Static_assert(offsetof(GyroPadState, gyro) == 0x18, "gyro offset");
 _Static_assert(offsetof(GyroPadState, steer_active) == 0x24, "steer_active offset");
 _Static_assert(offsetof(GyroPadState, steer_lx) == 0x28, "steer_lx offset");
 _Static_assert(offsetof(GyroPadState, touch_fingers) == 0x29, "touch_fingers offset");
+
+/* Touchpad click-zone table at 0x09ec8f00: the unused tail of the last rodata page (rodata ends
+ * at 0x09ec8ec0; no code or stored pointer references the tail). Readable by the game, written
+ * only by this payload via physical memory. It must NOT live in .text: GTA VI's .text is
+ * execute-only, so a data read there faults. Zones: 0 UL, 1 UR, 2 LL, 3 LR. */
+typedef struct __attribute__((packed)) {
+    uint32_t enabled;      /* +0x00 */
+    uint16_t mid_x;        /* +0x04: x >= mid_x -> right half */
+    uint16_t mid_y;        /* +0x06: y >= mid_y -> lower half */
+    uint32_t map[4];       /* +0x08: buttons sent instead of the touchpad click, per zone */
+} TouchMap;
+_Static_assert(sizeof(TouchMap) == 0x18, "TouchMap size");
 
 static const uint8_t CAM_ORIG[13] = {
     0xc5, 0xf8, 0x10, 0x43, 0x30,
@@ -117,21 +164,45 @@ static const uint8_t CAM_CAVE[178] = {
 };
 
 static const uint8_t PAD_ORIG[5] = { 0xe8, 0x8e, 0x4f, 0xb5, 0x00 };
-/* Pad cave (125 bytes). Same as v1.2 plus "mov cl,[rsi+0x34]; mov [rdx+0x29],cl"
- * (+0x57) copying ScePadData.touchData.fingers into GyroPadState.touch_fingers.
- * The two early-exit jumps (+0x13, +0x19) were widened by 6 to still land on `ret`. */
-static const uint8_t PAD_CAVE[125] = {
+/* Pad cave (285 bytes, 0x08f6a200..0x08f6a31c), assembled with Iced. A tool check confirms that
+ * (1) no data address points into .text (GTA VI .text is EXECUTE-ONLY, flags --X: reading the
+ * zone table from the code page crashed the game at the first pad read) and (2) every write
+ * through the state pointer hits only bytes the v1.2 build wrote. Flow:
+ *   call scePadReadState (stack kept 16-aligned); on success + connected:
+ *   - touchpad zone remap, only if TouchMap.enabled (else no state writes at all): on a touchpad
+ *     click, latch the zone from touch[0] x/y vs mid_x/mid_y into +0x0a for the whole press
+ *     (a latch outside 1..4 is ignored), clear the touchpad bit and OR in map[zone] (L2/R2
+ *     also force the analog trigger to 0xff); a click with no finger data is dropped for that
+ *     frame; releasing clears the latch.
+ *   - snapshot: buttons (after remap), sticks, gravity x/y, then zones off: L2/R2 + gravity z
+ *     (v1.2) / zones on: touch x/y at +0x14; gyro, finger count
+ *   - tilt steering override of leftStick.x (unchanged)
+ *   Saves/restores rcx, rdx, rax, r8. */
+static const uint8_t PAD_CAVE[285] = {
     0x56, 0x57, 0x48, 0x83, 0xec, 0x08, 0xe8, 0x85, 0xd1, 0xff, 0xff, 0x48,
-    0x83, 0xc4, 0x08, 0x5f, 0x5e, 0x85, 0xc0, 0x75, 0x67, 0x80, 0x7e, 0x4c,
-    0x00, 0x74, 0x61, 0x51, 0x52, 0x48, 0x8d, 0x15, 0x0c, 0x7f, 0x85, 0x05,
-    0xff, 0x02, 0x8b, 0x0e, 0x89, 0x4a, 0x04, 0x66, 0x8b, 0x4e, 0x04, 0x66,
-    0x89, 0x4a, 0x08, 0x66, 0x8b, 0x4e, 0x08, 0x66, 0x89, 0x4a, 0x0a, 0x48,
-    0x8b, 0x4e, 0x1c, 0x48, 0x89, 0x4a, 0x0c, 0x8b, 0x4e, 0x24, 0x89, 0x4a,
-    0x14, 0x48, 0x8b, 0x4e, 0x28, 0x48, 0x89, 0x4a, 0x18, 0x8b, 0x4e, 0x30,
-    0x89, 0x4a, 0x20, 0x8a, 0x4e, 0x34, 0x88, 0x4a, 0x29,
-    0x83, 0x7a, 0x24, 0x00, 0x74, 0x17, 0x0f, 0xb6, 0x4e,
-    0x04, 0x83, 0xf9, 0x68, 0x72, 0x0e, 0x81, 0xf9, 0x98, 0x00, 0x00, 0x00,
-    0x77, 0x06, 0x8a, 0x4a, 0x28, 0x88, 0x4e, 0x04, 0x5a, 0x59, 0xc3
+    0x83, 0xc4, 0x08, 0x5f, 0x5e, 0x85, 0xc0, 0x0f, 0x85, 0x03, 0x01, 0x00,
+    0x00, 0x80, 0x7e, 0x4c, 0x00, 0x0f, 0x84, 0xf9, 0x00, 0x00, 0x00, 0x51,
+    0x52, 0x50, 0x41, 0x50, 0x48, 0x8d, 0x15, 0x01, 0x7f, 0x85, 0x05, 0x4c,
+    0x8d, 0x05, 0xca, 0xec, 0xf5, 0x00, 0xff, 0x02, 0x41, 0x83, 0x38, 0x00,
+    0x74, 0x77, 0xf7, 0x06, 0x00, 0x00, 0x10, 0x00, 0x74, 0x6b, 0x0f, 0xb6,
+    0x42, 0x0a, 0x8d, 0x48, 0xff, 0x83, 0xf9, 0x03, 0x76, 0x2d, 0x31, 0xc0,
+    0x80, 0x7e, 0x34, 0x00, 0x74, 0x4f, 0x0f, 0xb7, 0x4e, 0x3c, 0x66, 0x41,
+    0x3b, 0x48, 0x04, 0x72, 0x05, 0x0d, 0x01, 0x00, 0x00, 0x00, 0x0f, 0xb7,
+    0x4e, 0x3e, 0x66, 0x41, 0x3b, 0x48, 0x06, 0x72, 0x05, 0x0d, 0x02, 0x00,
+    0x00, 0x00, 0xff, 0xc0, 0x88, 0x42, 0x0a, 0x41, 0x8b, 0x4c, 0x80, 0x04,
+    0x8b, 0x06, 0x25, 0xff, 0xff, 0xef, 0xff, 0x09, 0xc8, 0x89, 0x06, 0xf7,
+    0xc1, 0x00, 0x01, 0x00, 0x00, 0x74, 0x04, 0xc6, 0x46, 0x08, 0xff, 0xf7,
+    0xc1, 0x00, 0x02, 0x00, 0x00, 0x74, 0x12, 0xc6, 0x46, 0x09, 0xff, 0xeb,
+    0x0c, 0x81, 0x26, 0xff, 0xff, 0xef, 0xff, 0xeb, 0x04, 0xc6, 0x42, 0x0a,
+    0x00, 0x8b, 0x0e, 0x89, 0x4a, 0x04, 0x66, 0x8b, 0x4e, 0x04, 0x66, 0x89,
+    0x4a, 0x08, 0x48, 0x8b, 0x4e, 0x1c, 0x48, 0x89, 0x4a, 0x0c, 0x41, 0x83,
+    0x38, 0x00, 0x75, 0x10, 0x66, 0x8b, 0x4e, 0x08, 0x66, 0x89, 0x4a, 0x0a,
+    0x8b, 0x4e, 0x24, 0x89, 0x4a, 0x14, 0xeb, 0x06, 0x8b, 0x4e, 0x3c, 0x89,
+    0x4a, 0x14, 0x48, 0x8b, 0x4e, 0x28, 0x48, 0x89, 0x4a, 0x18, 0x8b, 0x4e,
+    0x30, 0x89, 0x4a, 0x20, 0x8a, 0x4e, 0x34, 0x88, 0x4a, 0x29, 0x83, 0x7a,
+    0x24, 0x00, 0x74, 0x17, 0x0f, 0xb6, 0x4e, 0x04, 0x83, 0xf9, 0x68, 0x72,
+    0x0e, 0x81, 0xf9, 0x98, 0x00, 0x00, 0x00, 0x77, 0x06, 0x8a, 0x4a, 0x28,
+    0x88, 0x4e, 0x04, 0x41, 0x58, 0x58, 0x5a, 0x59, 0xc3
 };
 
 typedef struct {
@@ -150,7 +221,19 @@ typedef struct {
     int touch_aim;    /* 0/1: finger on touchpad also enables gyro aim */
     int l2_no_vehicle;/* 0/1: L2 never enables gyro in vehicles (touchpad only) */
     int l2_no_melee;  /* 0/1: L2 only enables gyro with a gun/flashlight out (experimental) */
+    int tp_remap;     /* 0/1: touchpad click zones */
+    int tp_mid_x;     /* zone split, touch x units */
+    int tp_mid_y;     /* zone split, touch y units */
+    int tp_btn[8];    /* [zone*2 + slot]: one button bit or 0; zones UL, UR, LL, LR */
+    int tp_keep[4];   /* 0/1 per zone: keep touch-aim gyro running while that zone is clicked */
 } GyroConfig;
+
+/* ini / API names for tp_btn[] */
+static const char *const TP_BTN_KEYS[8] = {
+    "tp_ul_a", "tp_ul_b", "tp_ur_a", "tp_ur_b", "tp_ll_a", "tp_ll_b", "tp_lr_a", "tp_lr_b"
+};
+/* ini / API names for tp_keep[] (same zone order) */
+static const char *const TP_KEEP_KEYS[4] = { "tp_ul_keep", "tp_ur_keep", "tp_ll_keep", "tp_lr_keep" };
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static volatile int g_stop = 0;
@@ -159,8 +242,13 @@ static GyroConfig g_cfg = {
     .gyro_sens = 15, .gyro_yratio = 100, .gyro_dz = 2,
     .invert_x = 0, .invert_y = 0,
     .gyro_steer = 1, .steer_sens = 160, .steer_dz = 5, .steer_invert = 0,
-    .touch_aim = 1, .l2_no_vehicle = 1, .l2_no_melee = 0
+    .touch_aim = 1, .l2_no_vehicle = 1, .l2_no_melee = 0,
+    /* Off by default; every zone starts as a plain touchpad click (= stock behaviour). */
+    .tp_remap = 0, .tp_mid_x = 960, .tp_mid_y = 540,
+    .tp_btn = { BTN_TOUCH, 0, BTN_TOUCH, 0, BTN_TOUCH, 0, BTN_TOUCH, 0 }
 };
+static TouchMap g_tp_written;          /* last TouchMap written to the game */
+static int      g_tp_written_valid = 0;
 
 static pid_t    g_pid = -1;
 static uint64_t g_base = 0, g_dmap = 0, g_cr3 = 0;
@@ -168,8 +256,9 @@ static int      g_attached = 0, g_hook_live = 0, g_aim_active = 0, g_in_vehicle 
 static uint32_t g_last_cam_hits = 0, g_reset_seq = 1;
 static uint64_t g_last_cam_change_ns = 0;
 static double   g_acc_yaw = 0.0, g_acc_pitch = 0.0;
-static float    g_live_gyro[3] = {0}, g_live_grav[3] = {0};
-static uint8_t  g_live_steer_lx = 128, g_live_touch = 0;
+static float    g_live_gyro[3] = {0}, g_live_grav[2] = {0};
+static uint8_t  g_live_steer_lx = 128, g_live_touch = 0, g_live_tp_zone = 0;
+static uint16_t g_live_tx = 0, g_live_ty = 0;
 /* Cached weapon state (refreshed every 100 ms while on foot) */
 static uint32_t g_weapon_hash = 0, g_weapon_group = 0;
 static int      g_weapon_group_valid = 0, g_weapon_aimable = 0;
@@ -193,6 +282,7 @@ static uint64_t mono_ns(void) {
 }
 
 static int clampi(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
+static int phys_rw(uint64_t va, void *buf, size_t len, int wr);
 
 static void cfg_clamp(GyroConfig *c) {
     c->gyro_aim     = c->gyro_aim ? 1 : 0;
@@ -210,7 +300,53 @@ static void cfg_clamp(GyroConfig *c) {
     c->touch_aim     = c->touch_aim ? 1 : 0;
     c->l2_no_vehicle = c->l2_no_vehicle ? 1 : 0;
     c->l2_no_melee   = c->l2_no_melee ? 1 : 0;
+    c->tp_remap      = c->tp_remap ? 1 : 0;
+    c->tp_mid_x      = clampi(c->tp_mid_x, 1, 4000);
+    c->tp_mid_y      = clampi(c->tp_mid_y, 1, 4000);
+    for (int z = 0; z < 4; z++) c->tp_keep[z] = c->tp_keep[z] ? 1 : 0;
+    for (int i = 0; i < 8; i++) {
+        uint32_t b = (uint32_t)c->tp_btn[i];
+        /* exactly one allowed button bit, the shoot action, or 0 (none) */
+        if (b != TP_ACT_SHOOT && (b & ~TP_ALLOWED_MASK || (b & (b - 1)))) b = 0;
+        c->tp_btn[i] = (int)b;
+    }
+    /* "One button shoot" owns its whole zone: first slot = shoot, second slot = none. */
+    for (int z = 0; z < 4; z++) {
+        if ((uint32_t)c->tp_btn[z * 2] == TP_ACT_SHOOT || (uint32_t)c->tp_btn[z * 2 + 1] == TP_ACT_SHOOT) {
+            c->tp_btn[z * 2] = (int)TP_ACT_SHOOT;
+            c->tp_btn[z * 2 + 1] = 0;
+        }
+    }
 }
+
+static void tp_build(TouchMap *t) {
+    memset(t, 0, sizeof *t);
+    t->enabled = g_cfg.tp_remap ? 1u : 0u;
+    t->mid_x = (uint16_t)g_cfg.tp_mid_x;
+    t->mid_y = (uint16_t)g_cfg.tp_mid_y;
+    for (int z = 0; z < 4; z++) {
+        if ((uint32_t)g_cfg.tp_btn[z * 2] == TP_ACT_SHOOT)
+            t->map[z] = g_in_vehicle ? BTN_R1 : BTN_R2;   /* re-synced when the vehicle flag flips */
+        else
+            t->map[z] = (uint32_t)g_cfg.tp_btn[z * 2] | (uint32_t)g_cfg.tp_btn[z * 2 + 1];
+    }
+}
+
+/* Push the zone table to the game when it changed (or when forced on attach). */
+static int tp_sync_locked(int force) {
+    TouchMap t;
+    tp_build(&t);
+    if (!force && g_tp_written_valid && !memcmp(&t, &g_tp_written, sizeof t)) return 0;
+    /* May fail while the game has not faulted that page in yet; the cave then reads zeros
+     * (zones off) and we retry on the next loop pass. */
+    if (phys_rw(g_base + GTA6_PAD_TABLE_RVA, &t, sizeof t, 1) != 0) { g_tp_written_valid = 0; return -1; }
+    g_tp_written = t;
+    g_tp_written_valid = 1;
+    return 0;
+}
+
+/* True when the game is running with zones on, i.e. state +0x0a / +0x14 hold latch / touch x,y. */
+static int tp_active(void) { return g_tp_written_valid && g_tp_written.enabled; }
 
 static void cfg_load(void) {
     FILE *f = fopen(GYRO_CFG_PATH, "r");
@@ -235,6 +371,15 @@ static void cfg_load(void) {
             else if (!strcmp(k, "touch_aim")) g_cfg.touch_aim = v;
             else if (!strcmp(k, "l2_no_vehicle")) g_cfg.l2_no_vehicle = v;
             else if (!strcmp(k, "l2_no_melee")) g_cfg.l2_no_melee = v;
+            else if (!strcmp(k, "tp_remap")) g_cfg.tp_remap = v;
+            else if (!strcmp(k, "tp_mid_x")) g_cfg.tp_mid_x = v;
+            else if (!strcmp(k, "tp_mid_y")) g_cfg.tp_mid_y = v;
+            else {
+                for (int i = 0; i < 8; i++)
+                    if (!strcmp(k, TP_BTN_KEYS[i])) { g_cfg.tp_btn[i] = v; break; }
+                for (int z = 0; z < 4; z++)
+                    if (!strcmp(k, TP_KEEP_KEYS[z])) { g_cfg.tp_keep[z] = v; break; }
+            }
         }
     }
     fclose(f);
@@ -251,6 +396,11 @@ static void cfg_save_locked(void) {
         g_cfg.gyro_aim, g_cfg.ads_only, g_cfg.yaw_mode, g_cfg.gyro_sens, g_cfg.gyro_yratio,
         g_cfg.gyro_dz, g_cfg.invert_x, g_cfg.invert_y, g_cfg.gyro_steer, g_cfg.steer_sens,
         g_cfg.steer_dz, g_cfg.steer_invert, g_cfg.touch_aim, g_cfg.l2_no_vehicle, g_cfg.l2_no_melee);
+    fprintf(f, "tp_remap=%d\ntp_mid_x=%d\ntp_mid_y=%d\n", g_cfg.tp_remap, g_cfg.tp_mid_x, g_cfg.tp_mid_y);
+    for (int i = 0; i < 8; i++)
+        fprintf(f, "%s=%d\n", TP_BTN_KEYS[i], g_cfg.tp_btn[i]);
+    for (int z = 0; z < 4; z++)
+        fprintf(f, "%s=%d\n", TP_KEEP_KEYS[z], g_cfg.tp_keep[z]);
     fclose(f);
 }
 
@@ -342,6 +492,8 @@ static void detach_locked(void) {
     g_pid = -1; g_base = 0; g_cr3 = 0;
     g_weapon_hash = 0; g_weapon_group = 0; g_weapon_group_valid = 0; g_weapon_aimable = 0;
     g_aim_src_l2 = 0; g_aim_src_touch = 0; g_live_touch = 0;
+    g_live_tp_zone = 0; g_live_tx = 0; g_live_ty = 0;
+    g_tp_written_valid = 0;
 }
 
 /* Read the director's cached weapon. Group is trusted only if the info's own name hash
@@ -407,6 +559,9 @@ static void try_attach_locked(void) {
 
     g_reset_seq = 1; g_acc_yaw = 0.0; g_acc_pitch = 0.0;
 
+    /* Zone table first, so the pad cave never runs against a stale table. A failure here is not
+     * fatal (page not faulted in yet): the main loop retries, and until then zones stay off. */
+    tp_sync_locked(1);
     if (phys_rw(base + GTA6_CAM_CAVE_RVA, (void *)CAM_CAVE, sizeof CAM_CAVE, 1) != 0 ||
         phys_rw(base + GTA6_CAM_STATE_RVA, &st, sizeof st, 1) != 0 ||
         phys_rw(base + GTA6_PAD_CAVE_RVA, (void *)PAD_CAVE, sizeof PAD_CAVE, 1) != 0 ||
@@ -433,6 +588,7 @@ static void unhook_locked(void) {
     uint32_t zero = 0;
     phys_rw(g_base + GTA6_CAM_STATE_RVA + 0x04, &zero, sizeof zero, 1);
     phys_rw(g_base + GTA6_PAD_STATE_RVA + 0x24, &zero, sizeof zero, 1);
+    phys_rw(g_base + GTA6_PAD_TABLE_RVA, &zero, sizeof zero, 1);   /* TouchMap.enabled = 0 */
     usleep(30000);
     phys_rw(g_base + GTA6_CAM_HOOK_RVA, (void *)CAM_ORIG, sizeof CAM_ORIG, 1);
     phys_rw(g_base + GTA6_PAD_HOOK_RVA, (void *)PAD_ORIG, sizeof PAD_ORIG, 1);
@@ -451,7 +607,10 @@ static const char HTML_PAGE[] =
 ".grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:8px}"
 ".stat{background:#0f172a;border-radius:6px;padding:8px;font-size:.85rem}.stat b{display:block;color:#94a3b8;font-size:.75rem}"
 "input[type=range]{width:180px}select,button{background:#334155;color:#f8fafc;border:1px solid #475569;border-radius:6px;padding:6px 10px;cursor:pointer}"
-"button.danger{background:#991b1b;border-color:#dc2626}.badge{padding:3px 8px;border-radius:99px;font-size:.8rem;background:#334155}</style></head><body>"
+"button.danger{background:#991b1b;border-color:#dc2626}.badge{padding:3px 8px;border-radius:99px;font-size:.8rem;background:#334155}"
+".tp{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:10px 0}"
+".zone{background:#0f172a;border:2px solid #334155;border-radius:8px;padding:8px}.zone.on{border-color:#4ade80}"
+".zone b{display:block;font-size:.8rem;color:#94a3b8;margin-bottom:6px}.zone select{width:100%;margin:2px 0}.keep{display:flex;align-items:center;gap:6px;font-size:.8rem;margin-top:6px;color:#cbd5e1}</style></head><body>"
 "<div class='card'><div class='row'><h1>GTA VI DualSense Gyro</h1><span id='st' class='badge'>...</span></div>"
 "<div class='grid' id='stats'></div></div>"
 "<div class='card'><h2>Gyro Aim (1:1 Direct Camera)</h2>"
@@ -470,9 +629,29 @@ static const char HTML_PAGE[] =
 "<div class='row'><label>Steering Sensitivity (<span id='v_ssens'></span>)</label><input type='range' id='steer_sens' min='25' max='300'></div>"
 "<div class='row'><label>Steering Deadzone (<span id='v_sdz'></span>)</label><input type='range' id='steer_dz' min='0' max='30'></div>"
 "<div class='row'><label>Invert Steering</label><input type='checkbox' id='steer_invert'></div></div>"
+"<div class='card'><h2>Touchpad Click Zones</h2>"
+"<div class='row'><label>Enable click zones <small>(each zone sends up to 2 buttons instead of the touchpad click)</small></label><input type='checkbox' id='tp_remap'></div>"
+"<div class='row'><small><b>One button shoot</b>: fires your gun with one binding everywhere: sends R2 on foot and R1 in vehicles "
+"(drive-by, bikes, aircraft). It uses the whole zone, so the zone's second button is turned off.</small></div>"
+"<div class='tp'>"
+"<div class='zone' id='z1'><b>Upper left</b><select class='tps' id='tp_ul_a'></select><select class='tps' id='tp_ul_b'></select><label class='keep'><input type='checkbox' id='tp_ul_keep'> Keep gyro on</label></div>"
+"<div class='zone' id='z2'><b>Upper right</b><select class='tps' id='tp_ur_a'></select><select class='tps' id='tp_ur_b'></select><label class='keep'><input type='checkbox' id='tp_ur_keep'> Keep gyro on</label></div>"
+"<div class='zone' id='z3'><b>Lower left</b><select class='tps' id='tp_ll_a'></select><select class='tps' id='tp_ll_b'></select><label class='keep'><input type='checkbox' id='tp_ll_keep'> Keep gyro on</label></div>"
+"<div class='zone' id='z4'><b>Lower right</b><select class='tps' id='tp_lr_a'></select><select class='tps' id='tp_lr_b'></select><label class='keep'><input type='checkbox' id='tp_lr_keep'> Keep gyro on</label></div>"
+"</div>"
+"<div class='row'><label>Left/right split X (<span id='v_tmx'></span>)</label><input type='range' id='tp_mid_x' min='100' max='1900'></div>"
+"<div class='row'><label>Top/bottom split Y (<span id='v_tmy'></span>)</label><input type='range' id='tp_mid_y' min='100' max='1000'></div>"
+"<div class='row'><small>Finger: <span id='v_txy'>-</span> &nbsp; Pressed zone: <span id='v_tz'>-</span></small></div></div>"
 "<div class='card row'><span>Hold <b>L1+R1+Options</b> (1.5s) or click:</span><button class='danger' id='stop'>Stop &amp; Unhook</button></div>"
 "<script>const $=id=>document.getElementById(id);"
-"const IDS=['gyro_aim','ads_only','touch_aim','l2_no_vehicle','l2_no_melee','yaw_mode','gyro_sens','gyro_yratio','gyro_dz','invert_x','invert_y','gyro_steer','steer_sens','steer_dz','steer_invert'];"
+"const SHOOT=1073741824;"
+"const BT=[[0,'None'],[SHOOT,'One button shoot'],[1048576,'Touchpad click (Map)'],[16384,'Cross'],[8192,'Circle'],[32768,'Square'],[4096,'Triangle'],"
+"[1024,'L1'],[2048,'R1'],[256,'L2'],[512,'R2'],[2,'L3'],[4,'R3'],[8,'Options'],"
+"[16,'D-Pad Up'],[64,'D-Pad Down'],[128,'D-Pad Left'],[32,'D-Pad Right']];"
+"document.querySelectorAll('.tps').forEach(s=>s.innerHTML=BT.map(b=>`<option value='${b[0]}'>${b[1]}</option>`).join(''));"
+"const ZN=['-','Upper left','Upper right','Lower left','Lower right'];"
+"const IDS=['gyro_aim','ads_only','touch_aim','l2_no_vehicle','l2_no_melee','yaw_mode','gyro_sens','gyro_yratio','gyro_dz','invert_x','invert_y','gyro_steer','steer_sens','steer_dz','steer_invert',"
+"'tp_remap','tp_mid_x','tp_mid_y','tp_ul_a','tp_ul_b','tp_ur_a','tp_ur_b','tp_ll_a','tp_ll_b','tp_lr_a','tp_lr_b','tp_ul_keep','tp_ur_keep','tp_ll_keep','tp_lr_keep'];"
 "const WN={0:'none',0xA2719263:'Unarmed',0x8BB05FD7:'Flashlight'},GN={0xD49321D4:'Melee',0xA00FC1E4:'Unarmed'};"
 "const hx=v=>'0x'+(v>>>0).toString(16).toUpperCase().padStart(8,'0');"
 "let busy=0;async function poll(){try{const r=await(await fetch('/api/state',{cache:'no-store'})).json();"
@@ -480,20 +659,28 @@ static const char HTML_PAGE[] =
 "$('st').style.color=r.aim_active?'#4ade80':r.attached?'#facc15':'';"
 "$('stats').innerHTML=`<div class='stat'><b>Mode</b>${r.in_vehicle?'In Vehicle':'On Foot'}</div>"
 "<div class='stat'><b>Gyro (rad/s)</b>${r.gx.toFixed(2)}, ${r.gy.toFixed(2)}, ${r.gz.toFixed(2)}</div>"
-"<div class='stat'><b>Tilt (G)</b>${r.ax.toFixed(2)}, ${r.ay.toFixed(2)}, ${r.az.toFixed(2)}</div>"
+"<div class='stat'><b>Tilt (G)</b>${r.ax.toFixed(2)}, ${r.ay.toFixed(2)}</div>"
 "<div class='stat'><b>Steer LX</b>${r.steer_lx}</div>"
 "<div class='stat'><b>Touchpad fingers</b>${r.touch}</div>"
 "<div class='stat'><b>Aim trigger</b>${[r.src_l2?'L2':'',r.src_touch?'Touch':''].filter(Boolean).join(' + ')||'-'}</div>"
 "<div class='stat'><b>Weapon</b>${WN[r.w_hash]||hx(r.w_hash)}</div>"
 "<div class='stat'><b>Weapon group</b>${r.w_gvalid?(GN[r.w_group]||hx(r.w_group)):'unknown'}</div>"
 "<div class='stat'><b>Gun / flashlight out</b>${r.w_aimable?'Yes':'No'}</div>`;"
-"if(!busy){IDS.forEach(k=>{const el=$(k);if(el.type==='checkbox')el.checked=!!r.cfg[k];else el.value=r.cfg[k];});"
+"$('v_txy').textContent=!r.cfg.tp_remap?'(turn on click zones to see)':r.touch?`${r.tx}, ${r.ty}`:'-';$('v_tz').textContent=ZN[r.tp_zone]||'-';"
+"for(let i=1;i<=4;i++)$('z'+i).classList.toggle('on',r.tp_zone===i);"
+"if(!busy){IDS.forEach(k=>{const el=$(k);if(el.type==='checkbox')el.checked=!!r.cfg[k];else el.value=r.cfg[k];});lockShoot();"
 "$('v_sens').textContent=(r.cfg.gyro_sens/10).toFixed(1)+'x';$('v_yr').textContent=r.cfg.gyro_yratio+'%';"
 "$('v_gdz').textContent=(r.cfg.gyro_dz/100).toFixed(2);$('v_ssens').textContent=r.cfg.steer_sens+'%';"
-"$('v_sdz').textContent=(r.cfg.steer_dz/100).toFixed(2);}}catch(e){}}"
+"$('v_sdz').textContent=(r.cfg.steer_dz/100).toFixed(2);"
+"$('v_tmx').textContent=r.cfg.tp_mid_x;$('v_tmy').textContent=r.cfg.tp_mid_y;}}catch(e){}}"
 "IDS.forEach(k=>{const el=$(k);const fn=async()=>{busy=1;const v=el.type==='checkbox'?(el.checked?1:0):el.value;"
 "await fetch(`/api/set?${k}=${v}`,{cache:'no-store'});busy=0;poll();};"
 "if(el.type==='range')el.oninput=fn;else el.onchange=fn;});"
+/* Zone dropdowns: send both slots together; "One button shoot" takes slot a and locks slot b. */
+"function lockShoot(){['ul','ur','ll','lr'].forEach(z=>{$('tp_'+z+'_b').disabled=(+$('tp_'+z+'_a').value===SHOOT);});}"
+"document.querySelectorAll('.tps').forEach(s=>{s.onchange=async()=>{busy=1;const z=s.id.slice(3,5),a=$('tp_'+z+'_a'),b=$('tp_'+z+'_b');"
+"if(+s.value===SHOOT){a.value=SHOOT;b.value=0;}lockShoot();"
+"await fetch(`/api/set?tp_${z}_a=${a.value}&tp_${z}_b=${b.value}`,{cache:'no-store'});busy=0;poll();};});"
 "$('stop').onclick=()=>fetch('/api/stop',{cache:'no-store'});poll();setInterval(poll,400);</script></body></html>";
 
 static int parse_qint(const char *qs, const char *key, int *out) {
@@ -533,22 +720,31 @@ static void handle_http(int fd) {
         pthread_mutex_lock(&g_lock);
         int w = snprintf(body, sizeof body,
             "{\"attached\":%d,\"hook_live\":%d,\"aim_active\":%d,\"in_vehicle\":%d,"
-            "\"gx\":%.3f,\"gy\":%.3f,\"gz\":%.3f,\"ax\":%.3f,\"ay\":%.3f,\"az\":%.3f,\"steer_lx\":%u,"
-            "\"touch\":%u,\"src_l2\":%d,\"src_touch\":%d,"
+            "\"gx\":%.3f,\"gy\":%.3f,\"gz\":%.3f,\"ax\":%.3f,\"ay\":%.3f,\"steer_lx\":%u,"
+            "\"touch\":%u,\"src_l2\":%d,\"src_touch\":%d,\"tx\":%u,\"ty\":%u,\"tp_zone\":%u,"
             "\"w_hash\":%u,\"w_group\":%u,\"w_gvalid\":%d,\"w_aimable\":%d,"
             "\"cfg\":{\"gyro_aim\":%d,\"ads_only\":%d,\"yaw_mode\":%d,\"gyro_sens\":%d,\"gyro_yratio\":%d,"
             "\"gyro_dz\":%d,\"invert_x\":%d,\"invert_y\":%d,\"gyro_steer\":%d,\"steer_sens\":%d,\"steer_dz\":%d,\"steer_invert\":%d,"
-            "\"touch_aim\":%d,\"l2_no_vehicle\":%d,\"l2_no_melee\":%d}}",
+            "\"touch_aim\":%d,\"l2_no_vehicle\":%d,\"l2_no_melee\":%d,"
+            "\"tp_remap\":%d,\"tp_mid_x\":%d,\"tp_mid_y\":%d",
             g_attached, g_hook_live, g_aim_active, g_in_vehicle,
             g_live_gyro[0], g_live_gyro[1], g_live_gyro[2],
-            g_live_grav[0], g_live_grav[1], g_live_grav[2], (unsigned)g_live_steer_lx,
+            g_live_grav[0], g_live_grav[1], (unsigned)g_live_steer_lx,
             (unsigned)g_live_touch, g_aim_src_l2, g_aim_src_touch,
+            (unsigned)g_live_tx, (unsigned)g_live_ty, (unsigned)g_live_tp_zone,
             g_weapon_hash, g_weapon_group, g_weapon_group_valid, g_weapon_aimable,
             g_cfg.gyro_aim, g_cfg.ads_only, g_cfg.yaw_mode, g_cfg.gyro_sens, g_cfg.gyro_yratio,
             g_cfg.gyro_dz, g_cfg.invert_x, g_cfg.invert_y, g_cfg.gyro_steer, g_cfg.steer_sens,
-            g_cfg.steer_dz, g_cfg.steer_invert, g_cfg.touch_aim, g_cfg.l2_no_vehicle, g_cfg.l2_no_melee);
+            g_cfg.steer_dz, g_cfg.steer_invert, g_cfg.touch_aim, g_cfg.l2_no_vehicle, g_cfg.l2_no_melee,
+            g_cfg.tp_remap, g_cfg.tp_mid_x, g_cfg.tp_mid_y);
+        for (int i = 0; i < 8 && w > 0 && (size_t)w < sizeof body; i++)
+            w += snprintf(body + w, sizeof body - (size_t)w, ",\"%s\":%d", TP_BTN_KEYS[i], g_cfg.tp_btn[i]);
+        for (int z = 0; z < 4 && w > 0 && (size_t)w < sizeof body; z++)
+            w += snprintf(body + w, sizeof body - (size_t)w, ",\"%s\":%d", TP_KEEP_KEYS[z], g_cfg.tp_keep[z]);
+        if (w > 0 && (size_t)w < sizeof body)
+            w += snprintf(body + w, sizeof body - (size_t)w, "}}");
         pthread_mutex_unlock(&g_lock);
-        rlen = w > 0 ? (size_t)w : 0;
+        rlen = (w > 0 && (size_t)w < sizeof body) ? (size_t)w : 0;
     } else if (!strcmp(path, "/api/set") && qs) {
         pthread_mutex_lock(&g_lock);
         parse_qint(qs, "gyro_aim", &g_cfg.gyro_aim);
@@ -566,6 +762,13 @@ static void handle_http(int fd) {
         parse_qint(qs, "touch_aim", &g_cfg.touch_aim);
         parse_qint(qs, "l2_no_vehicle", &g_cfg.l2_no_vehicle);
         parse_qint(qs, "l2_no_melee", &g_cfg.l2_no_melee);
+        parse_qint(qs, "tp_remap", &g_cfg.tp_remap);
+        parse_qint(qs, "tp_mid_x", &g_cfg.tp_mid_x);
+        parse_qint(qs, "tp_mid_y", &g_cfg.tp_mid_y);
+        for (int i = 0; i < 8; i++)
+            parse_qint(qs, TP_BTN_KEYS[i], &g_cfg.tp_btn[i]);
+        for (int z = 0; z < 4; z++)
+            parse_qint(qs, TP_KEEP_KEYS[z], &g_cfg.tp_keep[z]);
         cfg_clamp(&g_cfg);
         cfg_save_locked();
         pthread_mutex_unlock(&g_lock);
@@ -681,7 +884,7 @@ int main(void) {
         }
 
         memcpy(g_live_gyro, ps.gyro, sizeof g_live_gyro);
-        memcpy(g_live_grav, ps.gravity, sizeof g_live_grav);
+        memcpy(g_live_grav, ps.gravity, sizeof g_live_grav);   /* x,y (z slot holds touch x/y while zones are on) */
 
         /* Hold L1 + R1 + Options for 1.5s to cleanly unhook and exit */
         if ((ps.buttons & (BTN_L1 | BTN_R1 | BTN_OPTIONS)) == (BTN_L1 | BTN_R1 | BTN_OPTIONS)) {
@@ -694,6 +897,21 @@ int main(void) {
         int l1 = (ps.buttons & BTN_L1) != 0;
         int l2 = (ps.buttons & BTN_L2) != 0;
         g_live_touch = ps.touch_fingers;
+        /* +0x0a / +0x14 only mean latch / touch x,y while zones are on in the game. */
+        int tp_on = tp_active();
+        uint8_t zone = (tp_on && ps.l2_or_zone >= 1 && ps.l2_or_zone <= 4) ? ps.l2_or_zone : 0;
+        g_live_tp_zone = zone;
+        g_live_tx = tp_on ? ps.s14.touch.touch_x : 0;
+        g_live_ty = tp_on ? ps.s14.touch.touch_y : 0;
+        tp_sync_locked(0);   /* push zone-table edits from the Web UI (no-op if unchanged) */
+        /* Pressing the touchpad down is a click, not an aim: by default don't let the press (and
+         * the controller jolt it causes) drive touch-aim. A zone with "Keep gyro on" opts out,
+         * so touch-aim keeps running while that zone is held. Stock clicks (zones off) always
+         * pause touch-aim. */
+        int zone_keep = zone ? g_cfg.tp_keep[zone - 1] : 0;
+        int tp_clicking = zone ? !zone_keep : (ps.buttons & BTN_TOUCH) != 0;
+        /* L1 normally pauses gyro (weapon wheel); an L1 sent by a keep-gyro zone must not. */
+        if (zone_keep && (g_tp_written.map[zone - 1] & BTN_L1)) l1 = 0;
         /* Two independent triggers feed ONE accumulator, so L2 + touch together never
          * double the speed. "ADS Only" off means the L2 trigger is always considered held.
          * The no-snap reset below only fires on an off->on edge of the combined result,
@@ -701,7 +919,7 @@ int main(void) {
         int src_l2 = g_cfg.ads_only ? l2 : 1;
         if (g_in_vehicle && g_cfg.l2_no_vehicle) src_l2 = 0;          /* L2 = brake/reverse */
         if (!g_in_vehicle && g_cfg.l2_no_melee && !g_weapon_aimable) src_l2 = 0; /* fists/melee */
-        int src_touch = g_cfg.touch_aim && ps.touch_fingers > 0;
+        int src_touch = g_cfg.touch_aim && ps.touch_fingers > 0 && !tp_clicking;
         g_aim_src_l2 = src_l2; g_aim_src_touch = src_touch;
         int want_aim = g_cfg.gyro_aim && g_hook_live && !l1 && (src_l2 || src_touch);
         if (want_aim != g_aim_active) {

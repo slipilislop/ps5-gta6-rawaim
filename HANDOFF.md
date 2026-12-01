@@ -20,6 +20,7 @@ Unpacked from decrypted fSELF `eboot.bin` using `tools/unpack_fself.py` into `<r
 | `.data` / `.bss` | `0xa3f0000` .. `0xe7c54e8` | — | Globals & free `.bss` (`0xe7c0000..0xe7c5480`) |
 
 * **Stripped Metadata:** C++ RTTI and RAGE camera/input strings (`camThirdPerson*`, `INPUT_LOOK_*`) are stripped from `eboot.elf`.
+* **`.text` is EXECUTE-ONLY** (`PT_LOAD` flags `--X`; rodata is `R--`, `.data`/`.bss` `RW-`). Code caves may *run* there, but game-side code must never *read data* from `.text`: a data table at `0x08f6a380` read by the pad cave crashed the game at the first pad read (level load). The payload itself can still read/write `.text` because `phys_rw` goes through physical memory. Put read-only tables in the unused rodata tail (`0x09ec8ec0..0x09ecc000`) instead.
 
 ---
 
@@ -56,9 +57,11 @@ Unpacked from decrypted fSELF `eboot.bin` using `tools/unpack_fself.py` into `<r
 
 ### Free Memory Used (Zero Conflicts)
 * **Camera Code Cave:** `0x08f6a000 .. 0x08f6b000` (4 KiB all-zero `.text` padding; 178 bytes used). Completely disjoint from `VI-Patch` (`0x8f692e0..0x8f69fe7`).
-* **Pad Hook Code Cave (`gyro`):** `0x08f6a200` (125 bytes, inside the same `0x08f6a000..0x08f6b000` padding).
+* **Pad Hook Code Cave (`gyro`):** `0x08f6a200..0x08f6a31c` (285 bytes, inside the same `0x08f6a000..0x08f6b000` padding).
+* **Touchpad zone table (`gyro`, `TouchMap`):** `0x09ec8f00` (24 bytes) in the unused tail of the last rodata page (rodata ends `0x09ec8ec0`; no RIP-relative code refs and no stored pointers into `0x09ec8ec0..0x09ecc000`). Readable by the game (`R--`), written only by the payload via physical memory (retried until the page is present). **Not in `.text`** (execute-only).
 * **Shared `.bss` State:**
-  * `0x0e7c2100` (`RawAimState`, 48 bytes) & `0x0e7c2130` (`GyroPadState`, 44 bytes) — both inside the verified 0-xref `.bss` gap `0x0e7c20a8..0x0e7c217b`.
+  * `0x0e7c2100` (`RawAimState`, 48 bytes) & `0x0e7c2130` (`GyroPadState`, **44 bytes, must not grow**) — no RIP-relative xrefs, **but see caveat**.
+  * **Caveat (found 2026-12-01):** `0x0e7c20a8..0x0e7c217b` is not a free gap. It is a `0xD4`-byte **fallback record**: code at `0x14f5210`, `0x1504e9f`, `0x1508617` indexes a table of `0xD4`-byte entries and uses `&0x0e7c20a8` when the index is `>= 0x6C` (`imul rcx,0xD4 ... cmp eax,0x6C; cmovb`). It ends exactly where the next global (`0x0e7c217c`) starts. Our state overlaps record offsets `0x58..0xB3`; that footprint has worked in practice, but **do not grow it**: a test build that also wrote record `+0xB4..+0xB7` (GyroPadState `+0x2c`) was suspected of a launch crash, but that crash was really the execute-only `.text` read (see "`.text` is EXECUTE-ONLY"). The record type has live arrays at `+0xB0`, `+0xB2`, `+0xB6`, `+0xBC` (e.g. `vpblendw ...[rdx+r15*4+0xB0]`, `lea r9,[rdx+0xB2]` around `0x14f55xx`). A static "free .bss" scan is not proof either: HANDOFF notes `0x0e7c2200` also crashed although no code references it (likely inside an address-taken struct). Put new data in bytes the working build already writes, or in read-only tables in the `.text` cave page.
 
 ### Verified `ScePadData` & `CPad::Update` (`0x084123fd`) Findings
 * GTA VI reads `ScePadData` via `call 0x08f67390` (`scePadReadState@plt`) at `0x084123fd` (`e8 8e 4f b5 00`) with DualSense motion sensors already active:
@@ -66,8 +69,14 @@ Unpacked from decrypted fSELF `eboot.bin` using `tools/unpack_fself.py` into `<r
   * `+0x0c`: `quat` (`float[4]`, unit quaternion)
   * `+0x1c`: `gravity / accel` (`float[3]`, ~1.0 G vector; `gravity[0]` = left/right tilt for steering)
   * `+0x28`: `gyro / angularVelocity` (`float[3]`, rad/s: `[0]` pitch, `[1]` yaw, `[2]` roll)
-  * `+0x34`: `touchData.fingers` (`uint8_t`, 0..2 fingers on the touchpad)
-* **Pad Hook Cave (`0x08f6a200`, 125 bytes):** Preserves 16-byte stack alignment (`push rsi; push rdi; sub rsp, 8; call 0x8f67390; add rsp, 8; pop rdi; pop rsi`), uses integer-only registers (`rcx`/`rdx`, no XMM/YMM), snapshots `GyroPadState` to `0x0e7c2130` (including `touchData.fingers` → `GyroPadState+0x29` via `mov cl,[rsi+0x34]; mov [rdx+0x29],cl` at cave `+0x57`), and overrides `ScePadData.leftStick.x` when `steer_active != 0` and the physical left stick is centered (`104..152`).
+  * `+0x34`: `touchData.fingers` (`uint8_t`, 0..2 fingers on the touchpad); `+0x3c` / `+0x3e`: `touch[0].x` / `.y` (`uint16_t`)
+  * Button bits: touchpad click `0x00100000` (full list in `PS5-KBM-Bridge/src/kbm_engine.h`)
+* **Pad Hook Cave (`0x08f6a200`, 285 bytes, assembled with Iced; a tool check confirms no data address points into execute-only `.text` and every state write hits only bytes the v1.2 build wrote):** Preserves 16-byte stack alignment (`push rsi; push rdi; sub rsp, 8; call 0x8f67390; add rsp, 8; pop rdi; pop rsi`), uses integer-only registers (saves `rcx`/`rdx`/`rax`/`r8`, no XMM/YMM). On success + connected:
+  1. **Touchpad zone remap** (only if `TouchMap.enabled`; otherwise no state writes at all): on a touchpad click, latches the zone (`x >= mid_x` → right, `y >= mid_y` → lower; 0 UL, 1 UR, 2 LL, 3 LR) into `GyroPadState+0x0a` (L2-analog slot; a latch outside 1..4 is ignored) for the whole press, clears the touchpad bit and ORs in `TouchMap.map[zone]`; `L2`/`R2` in the map also force analog `+0x08`/`+0x09` to `0xff`. A click without finger data is dropped for that frame; release clears the latch.
+  2. Snapshots `GyroPadState` to `0x0e7c2130`: buttons (**after** remap), sticks, gravity x/y `+0x0c`, gyro `+0x18`, finger count `+0x29`; with zones **off** also L2/R2 `+0x0a` and gravity z `+0x14` (byte-for-byte the v1.2 writes), with zones **on** touch x/y at `+0x14` instead.
+  3. Overrides `ScePadData.leftStick.x` when `steer_active != 0` and the physical left stick is centered (`104..152`).
+* `TouchMap` (`0x09ec8f00`): `+0x00 enabled u32`, `+0x04 mid_x u16`, `+0x06 mid_y u16`, `+0x08 map[4] u32`.
+* Only the gameplay read (`0x084123fd`) is hooked; the other `scePadReadState` caller (`0x06f52802`, probably menus) still sees the stock touchpad.
 
 ### Player Weapon State (static RE, **not yet confirmed on console**)
 Found by static analysis of `eboot.elf` (v01.002.001); verify with the gyro Web UI weapon readout before relying on it.
@@ -225,6 +234,9 @@ cp out/etaHEN/payloads/ps5-kbm-bridge.elf ../ps5-kbm-bridge-rawaim.elf
 * **`l2_no_vehicle`** (default on): in vehicles L2 (brake/reverse) never enables gyro; touchpad only. Tilt steering pauses while touch-aiming in a vehicle.
 * **`l2_no_melee`** (default off, experimental): on foot, L2 enables gyro only when the director's cached weapon is a gun/flashlight (see *Player Weapon State*). Web UI shows live touch count, aim trigger, weapon hash, group and "gun out" for console verification.
 * `ads_only = 0` ("always on") is treated as "L2 always held", so both L2 rules apply to it too.
+* **Touchpad click zones** (`tp_remap`, default off): 4 quadrants, each sends up to 2 buttons (`tp_ul_a/b`, `tp_ur_a/b`, `tp_ll_a/b`, `tp_lr_a/b`, one button bit each) instead of the touchpad click; splits `tp_mid_x`/`tp_mid_y` (default `960`/`540`, assumes a ~1920x1080 touchpad; check with the Web UI's live finger x/y). Touch-aim is ignored while the touchpad is pressed down.
+  * **One button shoot** (special zone action, `TP_ACT_SHOOT = 0x40000000` in the ini): first slot only, forces the second slot to None. The payload resolves it while building `TouchMap`: `R2` on foot, `R1` in vehicles (GTA VI Default scheme: `fire` = R2; `veh_fire`/`bike_fire`/`air_fire` = R1, per `gta6.json`). Re-synced when `g_camGameplayDirector+0x0c1c` flips (polled every 100 ms), so the pad cave needs no vehicle logic.
+  * **Keep gyro on** (per zone, `tp_ul_keep`/`tp_ur_keep`/`tp_ll_keep`/`tp_lr_keep`, default off): by default a touchpad click pauses touch-aim (the press jolts the controller); a zone with this checked keeps touch-aim running while it is held, and an L1 sent by that zone does not trigger the weapon-wheel gyro pause. Payload-only logic (no cave change).
 
 ### Released in `v1.2.0`
 * **DualSense Direct 1:1 Gyro Aim & Vehicle Gyro Steering (`gyro/ps5_gta6_gyro.c`, `gyro/Makefile`):**
@@ -247,7 +259,7 @@ cp out/etaHEN/payloads/ps5-kbm-bridge.elf ../ps5-kbm-bridge-rawaim.elf
 
 ### Next TODOs
 0. **Open leads (reported by users, unverified):**
-   * **`LPZ-Framegen` conflict:** game crashes at load when used together with this mod (suspected hook / code cave overlap). Compare its patched addresses against our caves (`0x08f6a000..0x08f6a300`), hook sites (`0x04b97483`, `0x084123fd`) and `.bss` (`0x0e7c2100..0x0e7c215c`).
+   * **`LPZ-Framegen` conflict:** game crashes at load when used together with this mod (suspected hook / code cave overlap). Compare its patched addresses against our caves (`0x08f6a000..0x08f6a31c`), zone table (`0x09ec8f00..0x09ec8f17`), hook sites (`0x04b97483`, `0x084123fd`) and `.bss` (`0x0e7c2100..0x0e7c215b`).
    * **Right-stick float hook:** `CPad::Update` stores the processed right stick at `0x08412d39` (`vmovlps [rbx+0x38], xmm8`) and `0x08412ded` (`vmovlps [rbx+0x40], xmm2`); reported static address `0x0e063668`. Instructions are confirmed in `eboot.elf`, runtime address is not. Could replace the `F7` Stick Mode for minigames, but it is a rate (not a delta), so verify 1:1 feel with a read-only probe first.
 1. **Extended Playtest Polish:**
    * Collect feedback from extended gameplay testing (foot/car/bike/air/map/weapon-wheel edge cases) and polish `gta6` bindings if needed.
