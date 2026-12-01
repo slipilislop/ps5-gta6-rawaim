@@ -76,6 +76,12 @@ PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk make clean all
 
 The compiled ELFs are written to `PS5-KBM-Bridge/out/etaHEN/payloads/ps5-kbm-bridge.elf` and `gyro/ps5-gta6-gyro.elf`.
 
+**Windows (gyro only, no WSL):** install LLVM (`winget install LLVM.LLVM`), unzip the [ps5-payload-sdk v0.50 release](https://github.com/ps5-payload-dev/sdk/releases/tag/v0.50), then run:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File gyro\build_win.ps1 -Sdk C:/path/to/ps5-payload-sdk
+```
+
 ---
 
 ## Repository Layout
