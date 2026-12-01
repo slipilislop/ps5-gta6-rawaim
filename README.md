@@ -1,10 +1,10 @@
-# PS5 GTA VI — Raw Mouse & Keyboard + Direct DualSense Gyro Aim & Steering (`PPSA38500`)
+# PS5 GTA VI — Raw Mouse & Keyboard + Direct DualSense Gyro Aim (`PPSA38500`)
 
 **By [`soldsawn`](https://github.com/soldsawn)** · Built on [`PS5-KBM-Bridge`](https://github.com/coru182/PS5-KBM-Bridge)
 
 Play **Grand Theft Auto VI (`PPSA38500`, `v01.002.001`)** on jailbroken PS5 with:
 1. **`ps5-kbm-bridge-rawaim.elf`** — **True 1:1 raw mouse aim** (no right-stick emulation), full keyboard controls, and automatic on-foot / vehicle / menu switching.
-2. **`ps5-gta6-gyro.elf`** — **Direct 1:1 DualSense Gyro Aim** (injected straight into GTA VI's camera) and **Vehicle Gyro Steering** (`leftStick.x` tilt steering).
+2. **`ps5-gta6-gyro.elf`** — **Direct 1:1 DualSense Gyro Aim** (injected straight into GTA VI's camera).
 
 Instead of emulating a right analog stick (which suffers from Rockstar's deadzone, acceleration ramp-up, and turn-speed cap), both payloads inject deltas directly in radians into GTA VI's live camera update.
 
@@ -48,15 +48,15 @@ Instead of emulating a right analog stick (which suffers from Rockstar's deadzon
 
 ---
 
-## DualSense Direct Gyro Aim & Gyro Steering (`ps5-gta6-gyro.elf`)
+## DualSense Direct Gyro Aim (`ps5-gta6-gyro.elf`)
 
 For DualSense controller players, `ps5-gta6-gyro.elf` provides:
 * **1:1 Direct Camera Gyro Aim:** Injects DualSense angular velocity directly into GTA VI's camera (`camLookAroundHelper::Update`) with zero right-stick emulation (Always-On or `L2` ADS-only).
 * **Touchpad Gyro Trigger:** Resting a finger on the touchpad also enables gyro aim (works together with `L2`, never at double speed). Optional in the Web UI.
-* **Smarter `L2`:** *Disable L2 gyro aim when driving* (on by default) keeps `L2` as brake/reverse in vehicles, so use the touchpad to aim from a vehicle (tilt steering pauses while you do). *Disable L2 gyro aim when unarmed / melee* (experimental, off by default) only lets `L2` enable gyro with a gun or flashlight out; the Web UI shows the detected weapon so you can check it.
-* **Touchpad Click Zones (optional):** Split the touchpad into 4 quarters; clicking each quarter sends up to 2 buttons of your choice (e.g. upper-left = Map, lower-right = L3+R3). The special **One button shoot** action fires your gun with one binding: R2 on foot, R1 in vehicles. Tick **Keep gyro on** on a zone to keep touch-aim running while you click it. Set them up in the Web UI, which also shows your live finger position and the pressed zone.
-* **Vehicle Gyro Steering:** Tilting the DualSense steers vehicles smoothly (`leftStick.x`) whenever you are in a vehicle (`g_camGameplayDirector+0x0c1c`).
-* **Live Web UI (`http://<PS5-IP>:8098`):** Adjust Gyro Aim sensitivity, vertical ratio, yaw axis (Yaw / Roll / Combined), deadzone, axis inversion, and Gyro Steering settings in real time (saved to `/data/ps5-gta6-gyro.ini`).
+* **Smarter `L2`:** *Disable L2 gyro aim when driving* (on by default) keeps `L2` as brake/reverse in vehicles, so use the touchpad to aim from a vehicle. *Disable L2 gyro aim when unarmed / melee* (experimental, off by default) only lets `L2` enable gyro with a gun or flashlight out; the Web UI shows the detected weapon so you can check it.
+* **Touchpad Click Zones (optional):** Split the touchpad into 4 quarters; clicking each quarter sends up to 2 buttons of your choice (e.g. upper-left = Map, lower-right = L3+R3). The special **One button shoot** action fires your gun with one binding: R2 on foot, R1 in vehicles. Tick **Keep gyro on** on a zone to keep touch-aim running while you click it. "One button shoot" also fires with the gun lowered (it reports the R2 adaptive trigger as pushed through its resistance). Set them up in the Web UI, which also shows your live finger position and the pressed zone.
+* **Hip-fire on `R2` (optional):** *Enable on R2* turns gyro on while you hold `R2` on foot (independent of the `L2` and touchpad options; never in vehicles, where `R2` is the throttle).
+* **Live Web UI (`http://<PS5-IP>:8098`):** Adjust Gyro Aim sensitivity, vertical ratio, yaw axis (Yaw / Roll / Combined), deadzone, axis inversion and the touchpad click zones in real time (saved to `/data/ps5-gta6-gyro.ini`).
 * **Clean Exit:** Hold **`L1 + R1 + Options`** for 1.5 seconds (or click **Stop & Unhook** in the Web UI) to restore GTA VI's original bytes.
 
 ---
@@ -70,7 +70,7 @@ Prerequisites: `clang`, `lld`, `gcc`, `make`, `python3`, `git`, `unzip`, and [`p
 cd PS5-KBM-Bridge
 PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk KBM_SKIP_LAUNCHER=1 bash build_wsl.sh
 
-# DualSense Gyro Aim & Steering
+# DualSense Gyro Aim
 cd ../gyro
 PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk make clean all
 ```
@@ -89,7 +89,7 @@ powershell -ExecutionPolicy Bypass -File gyro\build_win.ps1 -Sdk C:/path/to/ps5-
 
 * `PS5-KBM-Bridge/src/kbm_gta6_rawaim.c` / `.h` — Kernel/physical R/W attachment, code cave installer, lock-free delta producer, live-memory auto-layer detection, and clean unhook.
 * `PS5-KBM-Bridge/src/kbm_bridge.c` — Integrates raw mouse feeding on USB HID reports, centers virtual `rx/ry` when raw aim is active, and applies auto-layer switching.
-* `gyro/` — Standalone DualSense Direct 1:1 Gyro Aim & Vehicle Gyro Steering payload (`ps5_gta6_gyro.c`, `Makefile`).
+* `gyro/` — Standalone DualSense Direct 1:1 Gyro Aim payload (`ps5_gta6_gyro.c`, `Makefile`).
 * `probe/` — Lightweight read-only PS5 memory probes (`probe.c`, `probe_kbm*.c`, `probe_veh.c`) used during reverse engineering.
 * `tools/unpack_fself.py` — Helper to unpack decrypted fSELF `eboot.bin` into an ELF for offline analysis.
 * `HANDOFF.md` — Full reverse-engineering notes, RVAs, memory layout, and cave disassembly for future updates.
