@@ -3,9 +3,7 @@
 - Add customization for touchpad click. It can be used for thing such as Focus button, First person toggle, etc
 - Add One button shoot: The idea is that this action will be the shoot button regardless if you are on foot or vehicle. I like pressing the touchpad for shooting as it is less tiring than R2 adaptive trigger.
 
-# PS5 GTA VI — Raw Mouse & Keyboard + Direct DualSense Gyro Aim (`PPSA38500`)
-
-**By [`soldsawn`](https://github.com/soldsawn)** · Built on [`PS5-KBM-Bridge`](https://github.com/coru182/PS5-KBM-Bridge)
+<img width="691" height="1207" alt="image" src="https://github.com/user-attachments/assets/1f3c287a-7cc7-45ed-a95c-e55ae841ff4a" />
 
 ### Original readme below
 
