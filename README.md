@@ -1,6 +1,13 @@
+# My note
+
+- Add customization for touchpad click. It can be used for thing such as Focus button, First person toggle, etc
+- Add One button shoot: The idea is that this action will be the shoot button regardless if you are on foot or vehicle. I like pressing the touchpad for shooting as it is less tiring than R2 adaptive trigger.
+
 # PS5 GTA VI — Raw Mouse & Keyboard + Direct DualSense Gyro Aim (`PPSA38500`)
 
 **By [`soldsawn`](https://github.com/soldsawn)** · Built on [`PS5-KBM-Bridge`](https://github.com/coru182/PS5-KBM-Bridge)
+
+### Original readme below
 
 Play **Grand Theft Auto VI (`PPSA38500`, `v01.002.001`)** on jailbroken PS5 with:
 1. **`ps5-kbm-bridge-rawaim.elf`** — **True 1:1 raw mouse aim** (no right-stick emulation), full keyboard controls, and automatic on-foot / vehicle / menu switching.
